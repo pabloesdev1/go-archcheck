@@ -1,4 +1,3 @@
-
 package main
 
 import (
@@ -6,12 +5,17 @@ import (
 	"fmt"
 	"go/parser"
 	"go/token"
+	"io"
 	"os"
 	"os/exec"
-	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/fatih/color"
 )
+
+const version = "0.1.0"
 
 type Package struct {
 	ImportPath string
@@ -44,6 +48,15 @@ var allowed = map[Layer][]Layer{
 	Presentation:   {Domain, Application},
 	Cmd:            {Domain, Application, Infrastructure, Presentation},
 }
+
+var (
+	green  = color.New(color.FgGreen, color.Bold)
+	red    = color.New(color.FgRed, color.Bold)
+	yellow = color.New(color.FgYellow, color.Bold)
+	cyan   = color.New(color.FgCyan, color.Bold)
+	gray   = color.New(color.FgHiBlack)
+	white  = color.New(color.FgWhite, color.Bold)
+)
 
 func detectLayer(importPath string) Layer {
 	parts := strings.Split(importPath, "/")
@@ -85,16 +98,11 @@ func canImport(from, to Layer) bool {
 }
 
 func getPackages() ([]Package, error) {
-	cmd := exec.Command(
-		"go",
-		"list",
-		"-json",
-		"./...",
-	)
+	cmd := exec.Command("go", "list", "-json", "./...")
 
 	output, err := cmd.Output()
 	if err != nil {
-		return nil, fmt.Errorf("cannot execute go list: %w", err)
+		return nil, fmt.Errorf("cannot discover Go packages: %w", err)
 	}
 
 	decoder := json.NewDecoder(strings.NewReader(string(output)))
@@ -104,8 +112,14 @@ func getPackages() ([]Package, error) {
 	for {
 		var pkg Package
 
-		if err := decoder.Decode(&pkg); err != nil {
+		err := decoder.Decode(&pkg)
+
+		if err == io.EOF {
 			break
+		}
+
+		if err != nil {
+			return nil, fmt.Errorf("cannot decode package information: %w", err)
 		}
 
 		packages = append(packages, pkg)
@@ -126,9 +140,11 @@ func analyze(pkg Package) ([]Violation, error) {
 	fset := token.NewFileSet()
 
 	for _, filename := range pkg.GoFiles {
+		fullPath := filepath.Join(pkg.Dir, filename)
+
 		file, err := parser.ParseFile(
 			fset,
-			path.Join(pkg.Dir, filename),
+			fullPath,
 			nil,
 			parser.ImportsOnly,
 		)
@@ -152,6 +168,11 @@ func analyze(pkg Package) ([]Violation, error) {
 			if !canImport(layer, dependency) {
 				position := fset.Position(imp.Pos())
 
+				displayPath, err := filepath.Rel(".", position.Filename)
+				if err == nil {
+					position.Filename = displayPath
+				}
+
 				violations = append(violations, Violation{
 					File:         position.Filename,
 					Line:         position.Line,
@@ -166,55 +187,138 @@ func analyze(pkg Package) ([]Violation, error) {
 	return violations, nil
 }
 
+func printHeader() {
+	fmt.Println()
+	cyan.Printf("  go-archcheck")
+	gray.Printf(" v%s\n\n", version)
+
+	white.Println("  Analyzing project architecture...")
+	fmt.Println()
+}
+
+func printLayerStatus(layers map[Layer]bool, violations []Violation) {
+	layerOrder := []Layer{
+		Domain,
+		Application,
+		Infrastructure,
+		Presentation,
+	}
+
+	failed := make(map[Layer]bool)
+
+	for _, v := range violations {
+		failed[Layer(v.Layer)] = true
+	}
+
+	for _, layer := range layerOrder {
+		if !layers[layer] {
+			continue
+		}
+
+		if failed[layer] {
+			red.Printf("  ✗ ")
+		} else {
+			green.Printf("  ✓ ")
+		}
+
+		fmt.Println(string(layer))
+	}
+
+	fmt.Println()
+}
+
+func printViolations(violations []Violation) {
+	red.Println("  ARCHITECTURE VIOLATIONS")
+	fmt.Println()
+
+	for i, v := range violations {
+		red.Printf("  ✗ [ARCH-%03d] Forbidden dependency\n", i+1)
+
+		gray.Println()
+		fmt.Printf("    File: %s:%d\n\n", v.File, v.Line)
+
+		fmt.Printf("    From: ")
+		yellow.Println(v.Layer)
+
+		fmt.Printf("    To:   ")
+		red.Println(v.Dependency)
+
+		fmt.Println()
+		fmt.Println("    Import:")
+		gray.Printf("    %s\n\n", v.ImportedPath)
+
+		fmt.Println("    Reason:")
+		fmt.Printf(
+			"    %s must not depend on %s.\n\n",
+			v.Layer,
+			v.Dependency,
+		)
+
+		fmt.Println("    Suggestion:")
+		fmt.Println("    Define an interface in an inner layer")
+		fmt.Println("    and implement it in the outer layer.")
+
+		fmt.Println()
+	}
+}
+
+func printSummary(count int) {
+	fmt.Println("  " + strings.Repeat("─", 46))
+
+	if count == 0 {
+		green.Println("  ✓ Architecture validation successful!")
+		fmt.Println("  No dependency violations detected.")
+	} else {
+		red.Println("  ✗ Architecture validation failed")
+
+		if count == 1 {
+			red.Println("  1 violation detected")
+		} else {
+			red.Printf("  %d violations detected\n", count)
+		}
+	}
+
+	fmt.Println("  " + strings.Repeat("─", 46))
+	fmt.Println()
+}
+
 func main() {
+	printHeader()
+
 	packages, err := getPackages()
 	if err != nil {
-		fmt.Println("Error:", err)
+		red.Printf("  Error: %v\n", err)
 		os.Exit(1)
 	}
 
-	fmt.Println("\nAnalyzing architecture...\n")
-
 	var violations []Violation
+	layers := make(map[Layer]bool)
 
 	for _, pkg := range packages {
+		layer := detectLayer(pkg.ImportPath)
+
+		if layer != "" {
+			layers[layer] = true
+		}
+
 		results, err := analyze(pkg)
 		if err != nil {
-			fmt.Println("Error:", err)
+			red.Printf("  Error analyzing package: %v\n", err)
 			os.Exit(1)
 		}
 
 		violations = append(violations, results...)
 	}
 
-	if len(violations) == 0 {
-		fmt.Println("PASS: No architecture violations found.")
-		return
+	printLayerStatus(layers, violations)
+
+	if len(violations) > 0 {
+		printViolations(violations)
 	}
 
-	for _, violation := range violations {
-		fmt.Printf(
-			"FAIL: %s:%d\n",
-			violation.File,
-			violation.Line,
-		)
+	printSummary(len(violations))
 
-		fmt.Printf(
-			"  %s cannot import %s\n",
-			violation.Layer,
-			violation.Dependency,
-		)
-
-		fmt.Printf(
-			"  Import: %s\n\n",
-			violation.ImportedPath,
-		)
+	if len(violations) > 0 {
+		os.Exit(1)
 	}
-
-	fmt.Printf(
-		"Found %d architecture violation(s).\n",
-		len(violations),
-	)
-
-	os.Exit(1)
 }
